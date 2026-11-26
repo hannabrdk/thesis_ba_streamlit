@@ -1,476 +1,413 @@
 """
-Business Requirement Ticket Generator
-A Streamlit application for converting unstructured text into structured business requirements
+Система автоматичного вилучення бізнес-вимог з неструктурованого тексту.
+Веб-застосунок на Streamlit (локальний запуск):  python -m streamlit run requirement_ticket.py
+
+Конвеєр: речення -> класифікатор (MiniLM + XGBoost) -> сутності (spaCy) -> нечітка оцінка -> тікет.
+Аналітик підтверджує або відхиляє кожну запропоновану вимогу; рішення зберігаються у
+feedback/feedback.csv, а в експорт потрапляють лише підтверджені вимоги.
 """
 
-import streamlit as st
+import csv
+import html
+import inspect
+import io
 import json
 from datetime import datetime
-import plotly.graph_objects as go
-import plotly.express as px
-from requirement_processor import RequirementProcessor, create_ticket
 
-# Configure page
-st.set_page_config(
-	page_title="Business Requirement Ticket Generator",
-	page_icon="📋",
-	layout="wide",
-	initial_sidebar_state="expanded"
-)
+import pandas as pd
+import streamlit as st
 
-# Custom CSS for styling
-st.markdown("""
-	<style>
-		.requirement-true {
-			background-color: #d4edda;
-			border-left: 4px solid #28a745;
-			padding: 12px;
-			border-radius: 4px;
-		}
-		.requirement-false {
-			background-color: #f8d7da;
-			border-left: 4px solid #dc3545;
-			padding: 12px;
-			border-radius: 4px;
-		}
-		.entity-stakeholder {
-			background-color: #cfe2ff;
-			padding: 2px 6px;
-			border-radius: 3px;
-			margin: 0 2px;
-		}
-		.entity-action {
-			background-color: #fff3cd;
-			padding: 2px 6px;
-			border-radius: 3px;
-			margin: 0 2px;
-		}
-		.entity-object {
-			background-color: #d1ecf1;
-			padding: 2px 6px;
-			border-radius: 3px;
-			margin: 0 2px;
-		}
-		.entity-quality {
-			background-color: #e2e3e5;
-			padding: 2px 6px;
-			border-radius: 3px;
-			margin: 0 2px;
-		}
-		.entity-priority {
-			background-color: #f8c1c1;
-			padding: 2px 6px;
-			border-radius: 3px;
-			margin: 0 2px;
-		}
-		.ticket-output {
-			background-color: #f8f9fa;
-			border: 1px solid #dee2e6;
-			padding: 16px;
-			border-radius: 6px;
-			font-family: 'Courier New', monospace;
-		}
-		.confidence-badge {
-			display: inline-block;
-			padding: 4px 12px;
-			border-radius: 12px;
-			font-weight: bold;
-			color: white;
-			margin: 4px 0;
-		}
-		.confidence-high {
-			background-color: #28a745;
-		}
-		.confidence-medium {
-			background-color: #ffc107;
-			color: black;
-		}
-		.confidence-low {
-			background-color: #dc3545;
-		}
-	</style>
-""", unsafe_allow_html=True)
+import feedback_store
+from requirement_processor import TICKET_FIELDS, RequirementPipeline, create_ticket
 
-# Initialize processor
-@st.cache_resource
-def load_processor():
-	return RequirementProcessor()
+st.set_page_config(page_title="Формування бізнес-вимог", page_icon="📋", layout="wide")
 
-processor = load_processor()
+# Сумісність зі старими й новими версіями Streamlit: «розтягнути на всю ширину»
+STRETCH = ({"width": "stretch"} if "width" in inspect.signature(st.button).parameters
+           else {"use_container_width": True})
 
-# Sidebar configuration
-st.sidebar.title("⚙️ Configuration")
-confidence_threshold = st.sidebar.slider(
-	"Requirement Confidence Threshold",
-	min_value=0.0,
-	max_value=1.0,
-	value=0.3,
-	step=0.05,
-	help="Minimum confidence score for text to be classified as a requirement"
-)
 
-st.sidebar.markdown("---")
-st.sidebar.markdown(
-	"""
-	### 📖 How it works
+def show_df(df, **kw):
+    try:
+        st.dataframe(df, width="stretch", **kw)
+    except Exception:
+        st.dataframe(df, use_container_width=True, **kw)
 
-	1. **Input**: Paste or type unstructured text describing a business need
-	2. **Analysis**: The system:
-	   - Identifies if text is a business requirement
-	   - Extracts key entities (stakeholder, action, object, etc.)
-	   - Highlights important keywords
-	   - Calculates confidence scores
-	3. **Output**: Generates a structured ticket with extracted information
+COLORS = {
+    "STAKEHOLDER": "#cfe2ff", "SYSTEM": "#e7d4f5", "ACTION": "#fff3cd", "OBJECT": "#d1ecf1",
+    "CONDITION": "#d4f1f4", "CONSTRAINT": "#f5d5f5", "PRIORITY": "#f8c1c1", "QUALITY": "#e2e3e5",
+}
+FIELD_UA = {"stakeholder": "Стейкхолдер", "system": "Система", "action": "Дія",
+            "object": "Об'єкт", "conditions": "Умова", "constraints": "Обмеження"}
+PRIORITY_UA = {"high": "🔴 високий", "medium": "🟠 середній", "low": "🟢 низький"}
+STATUS_UA = {None: "⏳ очікує перевірки", "confirmed": "✅ підтверджено",
+             "rejected": "❌ відхилено", "added": "✅ додано аналітиком"}
 
-	### 🏷️ Entity Types
-	- **STAKEHOLDER**: Who needs it (user, admin, customer, etc.)
-	- **ACTION**: What to do (create, update, delete, etc.)
-	- **OBJECT**: What to act upon (report, data, file, etc.)
-	- **QUALITY**: Non-functional requirements (secure, scalable, etc.)
-	- **PRIORITY**: Urgency level (high, medium, low)
-	"""
-)
+EXAMPLES = {
+    "Нотатки зустрічі": (
+        "Thanks everyone for joining the call today. "
+        "The system must allow the administrator to export monthly sales reports in PDF format. "
+        "John mentioned that the weather in Berlin was terrible last week. "
+        "Users should be able to reset their password via email within 5 minutes. "
+        "We will meet again next Tuesday to discuss the budget. "
+        "The platform needs to process at least 1000 transactions per second."
+    ),
+    "Лист від замовника": (
+        "Hi team, hope you had a great weekend. "
+        "Our customers need a mobile application that lets them track their orders in real time. "
+        "The checkout page should be fast and user-friendly. "
+        "Network latency must be minimal (< 30 ms per network packet). "
+        "By the way, the new office coffee machine finally works. "
+        "When a payment fails, the system shall send a notification to the manager."
+    ),
+    "Фрагмент документа RFI": (
+        "IT Purchasing is responsible for the commercial relations towards Suppliers. "
+        "The solution must ensure that it is possible to have multiple concurrent client instances "
+        "with different users connected on the same Windows server. "
+        "Thank you for your time and diligence. "
+        "Network latency must be minimal (< 30 ms per network packet)."
+    ),
+}
 
-# Main content
-st.title("📋 Business Requirement Ticket Generator")
-st.markdown(
-	"Transform unstructured text into structured business requirements with automatic entity extraction and confidence scoring."
-)
 
-# Create two columns for layout
-col1, col2 = st.columns(2)
+@st.cache_resource(show_spinner="Завантажую моделі (MiniLM, XGBoost, spaCy) — перший запуск триває до хвилини...")
+def load_pipeline():
+    return RequirementPipeline()
 
-with col1:
-	st.subheader("📝 Input Text")
-	user_text = st.text_area(
-		"Paste or type your business requirement text:",
-		height=250,
-		placeholder="Example: We need a mobile application that allows users to track their fitness goals and progress with real-time notifications",
-		key="user_input"
-	)
 
-with col2:
-	st.subheader("✨ Preview")
-	if user_text:
-		st.markdown("**Text Preview:**")
-		st.info(user_text[:200] + "..." if len(user_text) > 200 else user_text)
-	else:
-		st.info("Enter text to see preview...")
+# ---------------------------------------------------------------------------
+# Допоміжні функції
+# ---------------------------------------------------------------------------
+def highlight(sentence, spans):
+    out, last = [], 0
+    for s in sorted(spans, key=lambda x: x["start"]):
+        out.append(html.escape(sentence[last:s["start"]]))
+        out.append(
+            f'<span style="background:{COLORS.get(s["label"], "#eee")};padding:2px 5px;'
+            f'border-radius:4px;color:#111">{html.escape(sentence[s["start"]:s["end"]])}'
+            f'<sub style="font-size:9px;opacity:.7;margin-left:3px">{s["label"]}</sub></span>'
+        )
+        last = s["end"]
+    out.append(html.escape(sentence[last:]))
+    return '<div style="line-height:2.1;font-size:15px">' + "".join(out) + "</div>"
 
-# Process button
-if st.button("🚀 Analyze & Generate Ticket", use_container_width=True, type="primary"):
-	if not user_text.strip():
-		st.error("Please enter some text to analyze.")
-	else:
-		with st.spinner("Processing... This may take a moment..."):
-			# Extract entities
-			entities = processor.extract_entities(user_text)
 
-			# Determine if it's a requirement
-			is_req, req_score = processor.is_requirement(user_text, confidence_threshold)
+JIRA_FIELDS_EN = [("stakeholder", "Stakeholder"), ("system", "System"), ("action", "Action"),
+                  ("object", "Object"), ("conditions", "Condition"), ("constraints", "Constraint")]
 
-			# Create ticket
-			ticket = create_ticket(entities, is_req, req_score)
 
-			# Store in session state for display
-			st.session_state.processed_result = {
-				'entities': entities,
-				'is_requirement': is_req,
-				'req_score': req_score,
-				'ticket': ticket,
-				'keywords': processor.extract_keywords(user_text),
-				'highlighted_text': processor.highlight_text(user_text)
-			}
+def jira_csv(tickets, issue_type="Story"):
+    """CSV у форматі імпорту Jira: назви колонок збігаються з полями Jira, тип — Story,
+    пріоритет з великої літери. Без BOM, щоб Jira правильно прочитала першу колонку."""
+    buf = io.StringIO()
+    w = csv.writer(buf)
+    w.writerow(["Summary", "Description", "Issue Type", "Priority", "Labels", "Labels"])
+    for t in tickets:
+        details = [f"{name}: {t[f]}" for f, name in JIRA_FIELDS_EN if t.get(f)]
+        details += [f"Confidence (fuzzy model): {t['confidence']}",
+                    f"Classifier probability: {t['classifier_probability']}",
+                    f"Source ticket: {t['ticket_id']}"]
+        description = t["description"] + "\n\n" + "\n".join(details)
+        w.writerow([t["title"], description, issue_type, (t.get("priority") or "medium").capitalize(),
+                    "auto-extracted", t["ticket_id"]])
+    return buf.getvalue().encode("utf-8")
 
-# Display results if available
-if 'processed_result' in st.session_state:
-	result = st.session_state.processed_result
-	entities = result['entities']
-	is_req = result['is_requirement']
-	req_score = result['req_score']
-	ticket = result['ticket']
-	keywords = result['keywords']
-	highlighted_text = result['highlighted_text']
 
-	st.markdown("---")
-	st.subheader("📊 Analysis Results")
+def key(idx, name):
+    return f"r{st.session_state.run_id}_{idx}_{name}"
 
-	# Requirement classification banner
-	if is_req:
-		st.markdown(
-			f"""
-			<div class="requirement-true">
-				<h3>✅ Valid Business Requirement</h3>
-				<p>This text has been identified as a business requirement with <strong>high confidence</strong>.</p>
-			</div>
-			""",
-			unsafe_allow_html=True
-		)
-	else:
-		st.markdown(
-			f"""
-			<div class="requirement-false">
-				<h3>❌ Not a Business Requirement</h3>
-				<p>This text does not appear to be a structured business requirement. It may be general feedback or discussion.</p>
-			</div>
-			""",
-			unsafe_allow_html=True
-		)
 
-	# Metrics and visualizations
-	col1, col2, col3, col4 = st.columns(4)
+def edited_ticket(idx):
+    """Збирає тікет з полів, відредагованих аналітиком, і заново рахує нечітку оцінку."""
+    r = st.session_state.results[idx]
+    ner = dict(r["ner"])
+    for f in TICKET_FIELDS:
+        value = st.session_state.get(key(idx, f), ner.get(f) or "").strip()
+        ner[f] = value or None
+    fuzzy_json = pipeline.fuzzy.apply(ner)
+    return fuzzy_json, create_ticket(r["sentence"], r["probability"], fuzzy_json)
 
-	with col1:
-		st.metric("Requirement Score", f"{req_score:.0%}")
 
-	with col2:
-		st.metric("Extraction Confidence", f"{entities['confidence']:.0%}")
+def save_feedback(*args, **kw):
+    try:
+        feedback_store.record(*args, **kw)
+    except PermissionError:
+        st.session_state.fb_error = True
 
-	with col3:
-		entity_count = sum(1 for v in entities.values() if v and v != entities['originalText'])
-		st.metric("Entities Found", entity_count)
 
-	with col4:
-		keyword_count = len(keywords['requirement_keywords']) + len(keywords['quality_keywords'])
-		st.metric("Keywords Found", keyword_count)
+def decide(idx, decision):
+    r = st.session_state.results[idx]
+    fuzzy_json, ticket = edited_ticket(idx)
+    ticket["status"] = decision
+    r["fuzzy"], r["final_ticket"] = fuzzy_json, ticket
+    st.session_state.decisions[idx] = decision
+    save_feedback(r["sentence"], r["probability"], int(r["is_requirement"]), decision,
+                          source=st.session_state.source, ticket=ticket if decision != "rejected" else None)
 
-	# Two column layout for detailed results
-	col1, col2 = st.columns(2)
 
-	with col1:
-		st.subheader("🔍 Highlighted Text")
-		st.markdown(
-			"""
-			<style>
-				.highlighted-text { line-height: 1.8; font-size: 14px; }
-				.entity-STAKEHOLDER { background-color: #cfe2ff; padding: 2px 6px; border-radius: 3px; font-weight: bold; }
-				.entity-ACTION { background-color: #fff3cd; padding: 2px 6px; border-radius: 3px; font-weight: bold; }
-				.entity-OBJECT { background-color: #d1ecf1; padding: 2px 6px; border-radius: 3px; font-weight: bold; }
-				.entity-SYSTEM { background-color: #e7d4f5; padding: 2px 6px; border-radius: 3px; font-weight: bold; }
-				.entity-QUALITY { background-color: #e2e3e5; padding: 2px 6px; border-radius: 3px; font-weight: bold; }
-				.entity-PRIORITY { background-color: #f8c1c1; padding: 2px 6px; border-radius: 3px; font-weight: bold; }
-				.entity-CONDITION { background-color: #d4f1f4; padding: 2px 6px; border-radius: 3px; font-weight: bold; }
-				.entity-CONSTRAINT { background-color: #f5d5f5; padding: 2px 6px; border-radius: 3px; font-weight: bold; }
-			</style>
-			<div class="highlighted-text">
-		""",
-			unsafe_allow_html=True
-		)
+def add_missed(idx):
+    r = st.session_state.results[idx]
+    r.update(pipeline.extract_requirement(r["sentence"], r["probability"]))
+    r["added"] = True
+    st.session_state.decisions[idx] = "added"
+    ticket = dict(r["ticket"], status="added")
+    r["final_ticket"] = ticket
+    save_feedback(r["sentence"], r["probability"], 0, "added",
+                          source=st.session_state.source, ticket=ticket)
 
-		# Build HTML for highlighted text
-		html_text = ""
-		for text_segment, label in highlighted_text:
-			if label == "normal":
-				html_text += text_segment
-			else:
-				html_text += f'<span class="entity-{label}">{text_segment}</span> '
 
-		st.markdown(html_text + "</div>", unsafe_allow_html=True)
+def run_analysis(text, source):
+    st.session_state.results = pipeline.analyze(text, threshold)
+    st.session_state.decisions = {}
+    st.session_state.source = source
+    st.session_state.run_id = st.session_state.get("run_id", 0) + 1
 
-		# Legend
-		st.markdown("**Entity Legend:**")
-		legend_cols = st.columns(4)
-		with legend_cols[0]:
-			st.markdown('<span style="background-color: #cfe2ff; padding: 2px 6px; border-radius: 3px;">Stakeholder</span>', unsafe_allow_html=True)
-		with legend_cols[1]:
-			st.markdown('<span style="background-color: #fff3cd; padding: 2px 6px; border-radius: 3px;">Action</span>', unsafe_allow_html=True)
-		with legend_cols[2]:
-			st.markdown('<span style="background-color: #d1ecf1; padding: 2px 6px; border-radius: 3px;">Object</span>', unsafe_allow_html=True)
-		with legend_cols[3]:
-			st.markdown('<span style="background-color: #e2e3e5; padding: 2px 6px; border-radius: 3px;">Quality</span>', unsafe_allow_html=True)
 
-	with col2:
-		st.subheader("📈 Confidence Breakdown")
+# ---------------------------------------------------------------------------
+# Завантаження моделей
+# ---------------------------------------------------------------------------
+try:
+    pipeline = load_pipeline()
+except FileNotFoundError as e:
+    st.error(str(e))
+    st.stop()
 
-		# Create confidence gauge
-		confidence_data = {
-			'Requirement Score': req_score * 100,
-			'Extraction Confidence': entities['confidence'] * 100,
-		}
+info = pipeline.classifier.info
+synth = info.get("test_synth", {})
+ext = info.get("external", {})
 
-		fig = go.Figure(data=[
-			go.Bar(
-				y=list(confidence_data.keys()),
-				x=list(confidence_data.values()),
-				orientation='h',
-				marker=dict(
-					color=['#28a745' if v >= 70 else '#ffc107' if v >= 40 else '#dc3545' for v in confidence_data.values()]
-				),
-				text=[f"{v:.1f}%" for v in confidence_data.values()],
-				textposition='auto',
-			)
-		])
-		fig.update_layout(
-			xaxis_title="Confidence Score (%)",
-			yaxis_title="",
-			height=300,
-			margin=dict(l=0, r=0, t=0, b=0),
-			showlegend=False,
-			xaxis=dict(range=[0, 100])
-		)
-		st.plotly_chart(fig, use_container_width=True)
+# ---------------------------------------------------------------------------
+# Бічна панель
+# ---------------------------------------------------------------------------
+with st.sidebar:
+    st.title("⚙️ Налаштування")
+    threshold = st.slider("Поріг ймовірності «вимога»", 0.05, 0.95, 0.5, 0.05,
+                          help="Класифікатор оцінює для кожного речення ймовірність від 0 до 1, "
+                               "що це вимога. Речення з ймовірністю не меншою за поріг "
+                               "пропонується аналітику як вимога. Зміна порогу діє на наступний аналіз.")
+    st.markdown("---")
+    st.markdown("### 🧠 Моделі")
+    st.markdown(
+        f"**1. Класифікатор:** {info.get('embedder', 'all-MiniLM-L6-v2')} + XGBoost  \n"
+        f"**2. Сутності:** spaCy `{pipeline.ner.model_name}` + EntityRuler + синтаксичні залежності  \n"
+        f"**3. Оцінка:** нечітка логіка (scikit-fuzzy), правила R1–R6"
+    )
+    if pipeline.ner.fallback:
+        st.warning("Модель en_core_web_trf не знайдено — працює запасна en_core_web_sm.")
+    st.markdown("---")
+    st.markdown("### 📝 Зворотний зв'язок")
+    fb = feedback_store.load()
+    c1, c2, c3 = st.columns(3)
+    c1.metric("✅", int((fb["decision"] == "confirmed").sum()) if len(fb) else 0, help="Підтверджено")
+    c2.metric("❌", int((fb["decision"] == "rejected").sum()) if len(fb) else 0, help="Відхилено")
+    c3.metric("➕", int((fb["decision"] == "added").sum()) if len(fb) else 0, help="Додано вручну")
 
-	# Extracted entities
-	st.subheader("🏷️ Extracted Entities")
+# ---------------------------------------------------------------------------
+# Основна частина
+# ---------------------------------------------------------------------------
+st.title("📋 Автоматичне формування бізнес-вимог")
+st.caption("Текст → речення → класифікація (MiniLM + XGBoost) → сутності (spaCy) → "
+           "нечітка оцінка → тікет → перевірка аналітиком")
 
-	entity_cols = st.columns(2)
+if st.session_state.pop("fb_error", False):
+    st.error("Не вдалося записати рішення у feedback/feedback.csv — ймовірно, файл відкритий в Excel. "
+             "Закрий його і повтори дію.")
 
-	with entity_cols[0]:
-		st.markdown("**Primary Entities:**")
-		entity_info = []
-		if entities['stakeholder']:
-			entity_info.append(f"👤 **Stakeholder:** {entities['stakeholder']}")
-		if entities['action']:
-			entity_info.append(f"⚙️ **Action:** {entities['action']}")
-		if entities['object']:
-			entity_info.append(f"📦 **Object:** {entities['object']}")
-		if entities['system']:
-			entity_info.append(f"🖥️ **System:** {entities['system']}")
+tab_an, tab_fb, tab_model = st.tabs(["🔍 Аналіз тексту", "📝 Зворотний зв'язок", "📊 Про модель"])
 
-		if entity_info:
-			st.markdown("\n".join(entity_info))
-		else:
-			st.info("No primary entities extracted")
+with tab_an:
+    st.markdown("**Приклади:**")
+    cols = st.columns(len(EXAMPLES))
+    for col, (name, txt) in zip(cols, EXAMPLES.items()):
+        col.button(name, **STRETCH, key=f"ex_{name}",
+                   on_click=lambda t=txt: st.session_state.update(user_input=t))
 
-	with entity_cols[1]:
-		st.markdown("**Secondary Attributes:**")
-		attr_info = []
-		if entities['priority']:
-			attr_info.append(f"🎯 **Priority:** {entities['priority']}")
-		if entities['quality']:
-			attr_info.append(f"⭐ **Quality Attribute:** {entities['quality']}")
-		if entities['conditions']:
-			attr_info.append(f"🔄 **Condition:** {entities['conditions']}")
-		if entities['constraints']:
-			attr_info.append(f"⏱️ **Constraint:** {entities['constraints']}")
+    text = st.text_area("Текст англійською мовою (лист, протокол наради, документ):",
+                        height=170, key="user_input")
+    up = st.file_uploader("…або завантаж текстовий файл (.txt)", type=["txt"])
 
-		if attr_info:
-			st.markdown("\n".join(attr_info))
-		else:
-			st.info("No secondary attributes extracted")
+    if st.button("🚀 Знайти вимоги", type="primary", **STRETCH):
+        if up is not None:
+            run_analysis(up.getvalue().decode("utf-8", errors="ignore"), up.name)
+        elif text.strip():
+            run_analysis(text, "введений текст")
+        else:
+            st.error("Введи текст або завантаж файл.")
 
-	# Keywords analysis
-	st.subheader("🔑 Keywords Analysis")
+    results = st.session_state.get("results")
+    if results is not None:
+        if not results:
+            st.warning("У тексті не знайдено речень (мінімум 3 слова).")
+        else:
+            dec = st.session_state.decisions
+            proposed = [i for i, r in enumerate(results) if r["is_requirement"]]
+            st.markdown("---")
+            m1, m2, m3, m4, m5 = st.columns(5)
+            m1.metric("Речень", len(results))
+            m2.metric("Запропоновано вимог", len(proposed))
+            m3.metric("Підтверджено", sum(v in ("confirmed", "added") for v in dec.values()))
+            m4.metric("Відхилено", sum(v == "rejected" for v in dec.values()))
+            m5.metric("Очікують перевірки", sum(i not in dec for i in proposed))
 
-	keyword_cols = st.columns(2)
+            # 1. Класифікація
+            st.subheader("1. Класифікація речень")
+            show_df(pd.DataFrame([{
+                "Речення": r["sentence"],
+                "Ймовірність вимоги": r["probability"],
+                "Модель": "вимога" if r["is_requirement"] else "—",
+                "Рішення аналітика": STATUS_UA[dec.get(i)] if (r["is_requirement"] or i in dec) else "",
+            } for i, r in enumerate(results)]), hide_index=True,
+                column_config={"Ймовірність вимоги": st.column_config.ProgressColumn(
+                    "Ймовірність вимоги", min_value=0.0, max_value=1.0, format="%.3f")})
 
-	with keyword_cols[0]:
-		if keywords['requirement_keywords']:
-			st.markdown("**Requirement Keywords Detected:**")
-			keyword_text = ", ".join(f"`{kw}`" for kw in keywords['requirement_keywords'][:10])
-			st.markdown(keyword_text)
-		else:
-			st.info("No requirement keywords detected")
+            # 2. Картки вимог
+            st.subheader("2. Запропоновані вимоги — перевір кожну")
+            st.caption("Поля можна виправити перед підтвердженням — нечітка оцінка перерахується. "
+                       "Рішення зберігаються у feedback/feedback.csv.")
+            st.markdown(" ".join(
+                f'<span style="background:{c};padding:2px 6px;border-radius:4px;font-size:12px;color:#111">{l}</span>'
+                for l, c in COLORS.items()), unsafe_allow_html=True)
 
-	with keyword_cols[1]:
-		if keywords['quality_keywords']:
-			st.markdown("**Quality Keywords Detected:**")
-			quality_text = ", ".join(f"`{kw}`" for kw in keywords['quality_keywords'][:10])
-			st.markdown(quality_text)
-		else:
-			st.info("No quality keywords detected")
+            cards = [i for i, r in enumerate(results) if r["is_requirement"] or r.get("added")]
+            if not cards:
+                st.info("Модель не запропонувала жодної вимоги. Якщо вимога є, додай її в розділі 3.")
+            for i in cards:
+                r = results[i]
+                t = r.get("final_ticket") or r["ticket"]
+                f = r["fuzzy"]
+                status = dec.get(i)
+                with st.container(border=True):
+                    st.markdown(f"**{t['ticket_id']}** · {html.escape(t['title'])} · "
+                                f"пріоритет {PRIORITY_UA[f['priority']]} · {STATUS_UA[status]}")
+                    st.markdown(highlight(r["sentence"], r["spans"]), unsafe_allow_html=True)
 
-	# Generated Ticket
-	st.markdown("---")
-	st.subheader("🎫 Generated Business Requirement Ticket")
+                    st.markdown("**Поля тікета**")
+                    fcols = st.columns(3)
+                    for n, fld in enumerate(TICKET_FIELDS):
+                        fcols[n % 3].text_input(FIELD_UA[fld], value=r["ner"].get(fld) or "",
+                                                key=key(i, fld), disabled=status is not None)
+                    b, c = st.columns(2)
+                    with b:
+                        st.markdown("**Входи нечіткої моделі**")
+                        fi = f["_fuzzy_inputs"]
+                        st.markdown(
+                            f"- повнота (completeness) = {fi['completeness']:.3f}\n"
+                            f"- чіткість (clarity) = {fi['clarity']:.2f}\n"
+                            f"- сила обмеження = {fi['constraint_strength']:.2f}\n"
+                            f"- важливість стейкхолдера = {fi['stakeholder_importance']:.2f}"
+                        )
+                    with c:
+                        st.markdown("**Виходи**")
+                        st.metric("Ймовірність вимоги (класифікатор)", f"{r['probability']:.3f}")
+                        st.markdown(
+                            f"- впевненість (confidence) = **{f['confidence']:.2f}**\n"
+                            f"- пріоритет = **{f['priority']}** (оцінка {f['_priority_score']:.2f})\n"
+                            f"- якість = **{f['quality']}**"
+                        )
 
-	# Format ticket for display
-	ticket_display = {
-		"Ticket ID": ticket['ticket_id'],
-		"Title": ticket['title'],
-		"Description": ticket['description'],
-		"Is Requirement": "✅ Yes" if ticket['is_requirement'] else "❌ No",
-		"Requirement Confidence": f"{ticket['requirement_confidence']:.0%}",
-		"Stakeholder": ticket['stakeholder'] or "Not specified",
-		"Action": ticket['action'] or "Not specified",
-		"Object": ticket['object'] or "Not specified",
-		"System": ticket['system'] or "Not specified",
-		"Priority": ticket['priority'],
-		"Quality Attributes": ticket['quality_attributes'] or "Not specified",
-		"Conditions": ticket['conditions'] or "None",
-		"Constraints": ticket['constraints'] or "None",
-		"Status": ticket['status'],
-		"Generated": datetime.now().strftime("%Y-%m-%d %H:%M:%S")
-	}
+                    if r.get("added"):
+                        st.caption("Модель вважала це речення невимогою — його додав аналітик.")
+                    else:
+                        b1, b2, _ = st.columns([1, 1, 3])
+                        b1.button("✅ Підтвердити", key=key(i, "ok"), on_click=decide, args=(i, "confirmed"),
+                                  **STRETCH, type="primary" if status is None else "secondary")
+                        b2.button("❌ Відхилити", key=key(i, "no"), on_click=decide, args=(i, "rejected"),
+                                  **STRETCH)
+                    if st.checkbox("Показати JSON", key=key(i, "json")):
+                        st.json({"ner_output": r["ner"], "ticket": t})
 
-	st.markdown(
-		f"""
-		<div class="ticket-output">
-			{json.dumps(ticket_display, indent=2)}
-		</div>
-		""",
-		unsafe_allow_html=True
-	)
+            # 3. Невимоги
+            others = [i for i, r in enumerate(results) if not r["is_requirement"] and not r.get("added")]
+            st.subheader("3. Речення, які модель вважає невимогами")
+            if not others:
+                st.caption("Таких речень немає.")
+            else:
+                st.caption("Якщо серед них є вимога, яку модель пропустила, додай її кнопкою «➕ Це вимога».")
+                for i in others:
+                    r = results[i]
+                    x, y_, z = st.columns([6, 1, 1.2])
+                    x.markdown(html.escape(r["sentence"]))
+                    y_.markdown(f"ймовірність {r['probability']:.3f}")
+                    z.button("➕ Це вимога", key=key(i, "add"), on_click=add_missed, args=(i,),
+                             **STRETCH)
 
-	# Export options
-	st.markdown("---")
-	st.subheader("💾 Export Options")
+            # 4. Експорт
+            st.subheader("4. Експорт підтверджених вимог")
+            final = [results[i]["final_ticket"] for i, d in dec.items() if d in ("confirmed", "added")]
+            pending = sum(i not in dec for i in proposed)
+            if pending:
+                st.info(f"Ще {pending} запропонованих вимог очікують перевірки — вони не потраплять в експорт.")
+            if final:
+                stamp = datetime.now().strftime("%Y%m%d_%H%M")
+                e1, e2 = st.columns(2)
+                e1.download_button("📥 JSON", json.dumps(final, indent=2, ensure_ascii=False),
+                                   f"requirements_{stamp}.json", "application/json")
+                e2.download_button("🟦 CSV для Jira", jira_csv(final),
+                                   f"jira_import_{stamp}.csv", "text/csv",
+                                   help="Колонки, які Jira впізнає сама: Summary, Description, Issue Type (Story), "
+                                        "Priority (High / Medium / Low), Labels.")
+            else:
+                st.caption("Поки що немає підтверджених вимог.")
 
-	export_cols = st.columns(3)
+with tab_fb:
+    st.markdown(
+        "Кожне рішення аналітика — це новий розмічений приклад з реального документа. "
+        "Відхилені речення — саме ті «ділові невимоги», яких бракувало в навчальних даних. "
+        "Коли їх накопичиться достатньо, класифікатор можна перенавчити на цьому файлі "
+        "(колонки `sentence` і `analyst_label`)."
+    )
+    fb = feedback_store.load()
+    if fb.empty:
+        st.info("Рішень ще немає. Вони з'являться після перевірки вимог у вкладці «Аналіз тексту».")
+    else:
+        proposed_fb = fb[fb["model_label"] == 1]
+        k1, k2, k3, k4 = st.columns(4)
+        k1.metric("Рішень усього", len(fb))
+        k2.metric("Підтверджено", int((fb["decision"] == "confirmed").sum()))
+        k3.metric("Відхилено", int((fb["decision"] == "rejected").sum()))
+        k4.metric("Точність пропозицій моделі",
+                  f"{(proposed_fb['decision'] == 'confirmed').mean():.0%}" if len(proposed_fb) else "—",
+                  help="Частка запропонованих моделлю вимог, які аналітик підтвердив (precision на реальних текстах).")
+        show_df(fb[["timestamp", "source", "sentence", "model_probability", "decision"]], hide_index=True)
+        st.download_button("📥 Завантажити feedback.csv",
+                           feedback_store.load(latest_only=False).to_csv(index=False).encode("utf-8-sig"),
+                           "feedback.csv", "text/csv")
 
-	with export_cols[0]:
-		json_str = json.dumps(ticket_display, indent=2)
-		st.download_button(
-			label="📥 Download as JSON",
-			data=json_str,
-			file_name=f"{ticket['ticket_id']}.json",
-			mime="application/json"
-		)
-
-	with export_cols[1]:
-		# CSV export
-		import csv
-		import io
-		csv_buffer = io.StringIO()
-		writer = csv.writer(csv_buffer)
-		for key, value in ticket_display.items():
-			writer.writerow([key, value])
-
-		st.download_button(
-			label="📋 Download as CSV",
-			data=csv_buffer.getvalue(),
-			file_name=f"{ticket['ticket_id']}.csv",
-			mime="text/csv"
-		)
-
-	with export_cols[2]:
-		# Full entity data
-		entities_json = json.dumps(entities, indent=2)
-		st.download_button(
-			label="📊 Download Full Analysis",
-			data=entities_json,
-			file_name=f"{ticket['ticket_id']}_analysis.json",
-			mime="application/json"
-		)
-
-# Example section
-st.markdown("---")
-with st.expander("📚 Example Requirements"):
-	examples = [
-		"We need a mobile application that allows users to track their fitness goals and progress with real-time notifications",
-		"Ensure that the new software solution has a user-friendly interface and integrates seamlessly with existing systems",
-		"As an administrator, I need the ability to manage user permissions and security roles within the system",
-		"The system should support at least 1000 concurrent users with response times under 2 seconds"
-	]
-
-	def set_example(example_text):
-		st.session_state.user_input = example_text
-
-	for i, example in enumerate(examples, 1):
-		st.button(
-			f"📌 Example {i}: {example[:50]}...",
-			key=f"example_{i}",
-			on_click=set_example,
-			args=(example,)
-		)
-
-# Footer
-st.markdown("---")
-st.markdown(
-	"""
-	<div style="text-align: center; color: #666; font-size: 12px; margin-top: 20px;">
-		Business Requirement Ticket Generator | Powered by SpaCy & Streamlit
-	</div>
-	""",
-	unsafe_allow_html=True
-)
+with tab_model:
+    st.markdown("#### Як працює система")
+    st.markdown(
+        "1. **Розбиття на речення** — текст ділиться на речення та пункти списків.\n"
+        "2. **Класифікація** — кожне речення перетворюється моделлю all-MiniLM-L6-v2 на вектор із 384 чисел, "
+        "а XGBoost з гіперпараметрами, підібраними Optuna, оцінює ймовірність, що це вимога.\n"
+        "3. **Розпізнавання сутностей** — spaCy en_core_web_trf, правила EntityRuler і синтаксичні залежності "
+        "заповнюють поля: стейкхолдер, система, дія, об'єкт, умова, обмеження.\n"
+        "4. **Нечітка оцінка** — за повнотою, чіткістю, силою обмеження та важливістю стейкхолдера "
+        "визначаються впевненість, пріоритет і якість вимоги.\n"
+        "5. **Перевірка аналітиком** — вимога потрапляє в експорт лише після підтвердження."
+    )
+    if synth:
+        st.markdown("#### Перевірка на тестовій частині навчального набору (synth_req)")
+        a, b, c = st.columns(3)
+        a.metric("Accuracy", f"{synth['accuracy']:.4f}")
+        b.metric("F1 (вимога)", f"{synth['f1_requirement']:.4f}")
+        c.metric("Речень у тесті", synth["n"])
+        st.table(pd.DataFrame([[synth["tn"], synth["fp"]], [synth["fn"], synth["tp"]]],
+                              index=["Справжня: невимога", "Справжня: вимога"],
+                              columns=["Прогноз: невимога", "Прогноз: вимога"]))
+    if ext:
+        st.markdown("#### Зовнішня перевірка на реальних документах (RFI)")
+        a, b, c, d = st.columns(4)
+        a.metric("Accuracy", f"{ext['accuracy']:.4f}", help=f"Базовий рівень «усе — вимога»: {ext['baseline_accuracy']:.4f}")
+        b.metric("Balanced accuracy", f"{ext['balanced_accuracy']:.4f}")
+        c.metric("Macro F1", f"{ext['macro_f1']:.4f}")
+        d.metric("ROC-AUC", f"{ext['roc_auc']:.3f}")
+        st.table(pd.DataFrame([[ext["tn"], ext["fp"]], [ext["fn"], ext["tp"]]],
+                              index=["Справжня: невимога", "Справжня: вимога"],
+                              columns=["Прогноз: невимога", "Прогноз: вимога"]))
+        st.info("На реальних ділових документах модель пропонує як вимоги й багато невимог: "
+                "вона навчилася відрізняти діловий текст від стороннього, але не вимогу від іншого "
+                "ділового речення. Тому кожна запропонована вимога проходить перевірку аналітиком, "
+                "а його рішення збираються для перенавчання моделі на реальних даних.")
+    if info.get("best_params"):
+        with st.expander("Гіперпараметри XGBoost і версії бібліотек"):
+            st.json({"best_params": info["best_params"], "versions": info.get("versions", {})})
