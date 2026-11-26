@@ -1,0 +1,14 @@
+Project kickoff meeting - online store redesign
+
+Thanks everyone for joining today, it was great to finally meet the whole team.
+The system must allow the administrator to export monthly sales reports in PDF format.
+Anna said the traffic on the way to the office was terrible this morning.
+Customers should be able to track the status of their orders in real time.
+When a payment fails, the system shall send a notification to the manager.
+The checkout page should be fast and user-friendly.
+We also talked about the team-building event planned for next month.
+The platform needs to process at least 1000 transactions per second.
+Users must be able to reset their password via email within 5 minutes.
+The marketing department will prepare a new logo by the end of the quarter.
+All customer data should be stored in an encrypted database.
+Next meeting is on Tuesday at 10 am.

@@ -1,0 +1,28 @@
+{
+  "created": "2026-11-18",
+  "embedder": "all-MiniLM-L6-v2",
+  "classifier": "XGBClassifier",
+  "optuna": {"trials": 200, "best_trial": 129, "best_val_accuracy": 0.99539},
+  "best_params": {
+    "n_estimators": 476,
+    "learning_rate": 0.1555252418625242,
+    "max_depth": 2,
+    "min_child_weight": 2,
+    "subsample": 0.8604668642336243,
+    "colsample_bytree": 0.5584740133776962,
+    "gamma": 1.2315402152662447,
+    "reg_alpha": 1.1991504916475836e-06,
+    "reg_lambda": 1.6688094363722896
+  },
+  "train_data": "synth_req.csv: 16 263 речення; стратифіковане розбиття 80/20, random_state=42",
+  "test_synth": {"n": 3253, "accuracy": 0.9926, "f1_requirement": 0.9932,
+                 "tn": 1486, "fp": 18, "fn": 6, "tp": 1743},
+  "external": {"dataset": "final_dataset_clean.csv — речення з документів RFI",
+               "n": 377, "requirements": 263, "non_requirements": 114,
+               "accuracy": 0.6578, "balanced_accuracy": 0.4889, "macro_f1": 0.4434,
+               "roc_auc": 0.451, "baseline_accuracy": 0.6976,
+               "tn": 7, "fp": 107, "fn": 22, "tp": 241},
+  "versions": {"python": "3.11.0", "sentence-transformers": "6.2.0", "transformers": "5.20.2",
+               "torch": "2.12.0+cpu", "xgboost": "3.2.0", "scikit-learn": "1.7.2",
+               "spacy": "3.8.14", "en_core_web_trf": "3.8.0"}
+}
